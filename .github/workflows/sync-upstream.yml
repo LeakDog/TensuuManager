@@ -1,0 +1,146 @@
+name: Sync upstream and releases
+
+on:
+  schedule:
+    - cron: '17 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: upstream-sync
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: TensuuAI/TensuuManager
+
+jobs:
+  sync:
+    if: github.repository == 'LeakDog/TensuuManager' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Merge upstream main
+        run: |
+          git fetch --no-tags "https://github.com/$UPSTREAM.git" refs/heads/main:refs/remotes/upstream/main
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git merge --no-edit refs/remotes/upstream/main
+          git push origin HEAD:refs/heads/main
+
+      - name: Mirror releases and assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git fetch --no-tags "https://github.com/$UPSTREAM.git" 'refs/tags/*:refs/upstream-tags/*'
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import subprocess
+          from tempfile import TemporaryDirectory
+
+          upstream = os.environ['UPSTREAM']
+          fork = os.environ['GITHUB_REPOSITORY']
+          draft_marker = '<!-- draft created by upstream-sync -->'
+
+          def run(*args):
+              subprocess.run(args, check=True)
+
+          def output(*args):
+              return subprocess.check_output(args, encoding='utf-8').strip()
+
+          def api(path, *, paginated=False, method='GET', data=None):
+              args = ['gh', 'api', path, '--method', method]
+              if paginated:
+                  args.extend(['--paginate', '--slurp'])
+              if data is not None:
+                  args.extend(['--input', '-'])
+              result = subprocess.run(
+                  args, input=json.dumps(data) if data is not None else None,
+                  stdout=subprocess.PIPE, encoding='utf-8', check=True,
+              )
+              response = json.loads(result.stdout)
+              return [item for page in response for item in page] if paginated else response
+
+          def ensure_tag(tag):
+              fork_ref = f'refs/tags/{tag}'
+              upstream_ref = f'refs/upstream-tags/{tag}'
+              upstream_object = output('git', 'rev-parse', '--verify', upstream_ref)
+              remote = output('git', 'ls-remote', '--refs', 'origin', fork_ref)
+              if not remote:
+                  run('git', 'push', 'origin', f'{upstream_ref}:{fork_ref}')
+              elif remote != f'{upstream_object}	{fork_ref}':
+                  raise RuntimeError(f'Fork tag {tag} points to a different Git object')
+
+          def release_assets(repo, release_id):
+              return api(f'repos/{repo}/releases/{release_id}/assets?per_page=100', paginated=True)
+
+          def mirror_assets(source, target):
+              tag = source['tag_name']
+              current = {asset['name']: asset for asset in release_assets(fork, target['id'])}
+              for asset in release_assets(upstream, source['id']):
+                  name = asset['name']
+                  digest = asset.get('digest')
+                  if name in current:
+                      existing = current[name]
+                      if (existing['state'] != 'uploaded' or existing['size'] != asset['size']
+                              or (digest and existing.get('digest') != digest)):
+                          raise RuntimeError(f'Fork asset differs from upstream: {tag}/{name}')
+                      continue
+                  if Path(name).name != name or name in {'.', '..'}:
+                      raise RuntimeError(f'Unexpected asset filename: {name!r}')
+                  with TemporaryDirectory() as directory:
+                      path = Path(directory) / name
+                      run('curl', '--fail', '--silent', '--show-error', '--location', '--retry', '3',
+                          '--output', str(path), asset['browser_download_url'])
+                      if path.stat().st_size != asset['size']:
+                          raise RuntimeError(f'Wrong download size: {tag}/{name}')
+                      if digest:
+                          with path.open('rb') as binary:
+                              actual = 'sha256:' + hashlib.file_digest(binary, 'sha256').hexdigest()
+                          if actual != digest:
+                              raise RuntimeError(f'Download checksum mismatch: {tag}/{name}')
+                      label = asset.get('label')
+                      upload = f'{path}#{label}' if label else str(path)
+                      run('gh', 'release', 'upload', '--repo', fork, '--', tag, upload)
+
+          releases = [r for r in api(f'repos/{upstream}/releases?per_page=100', paginated=True)
+                      if not r['draft']]
+          existing = {r['tag_name']: r for r in api(f'repos/{fork}/releases?per_page=100', paginated=True)}
+          upstream_latest = (api(f'repos/{upstream}/releases/latest')['tag_name']
+                             if any(not r['prerelease'] for r in releases) else None)
+          fork_latest = (api(f'repos/{fork}/releases/latest')['tag_name']
+                         if any(not r['draft'] and not r['prerelease'] for r in existing.values()) else None)
+
+          for source in sorted(releases, key=lambda release: (release['published_at'], release['id'])):
+              tag = source['tag_name']
+              print(f'Syncing {tag}', flush=True)
+              ensure_tag(tag)
+              target = existing.get(tag)
+              metadata = {
+                  'name': source['name'] or '', 'body': source['body'] or '',
+                  'prerelease': source['prerelease'],
+              }
+              if target is None:
+                  target = api(f'repos/{fork}/releases', method='POST', data={
+                      **metadata, 'tag_name': tag, 'draft': True, 'body': draft_marker,
+                  })
+              elif target['draft'] and target['body'] != draft_marker:
+                  raise RuntimeError(f'Fork already has a separate draft for {tag}')
+              mirror_assets(source, target)
+              make_latest = tag == upstream_latest
+              changed = any((target[key] if key == 'prerelease' else target[key] or '') != value
+                            for key, value in metadata.items())
+              if target['draft'] or changed or (make_latest and fork_latest != tag):
+                  api(f"repos/{fork}/releases/{target['id']}", method='PATCH', data={
+                      **metadata, 'draft': False, 'make_latest': 'true' if make_latest else 'false',
+                  })
+          PY
