@@ -6,17 +6,26 @@
 
 用户直接给了地址就用它。用户只给了群管家目录、或当前目录就是安装目录时，在该目录内只读定位；不全盘搜索，不扫端口。目录不确定但本机可能正在运行时，只确认匹配的群管家进程及其可执行文件位置、对应监听地址这类必要信息，不打印完整命令行，也不据此扩大访问范围。
 
-1. **启动记录按输出通道读取**：终端或启动器捕获的 stdout 里才有 `Starting DataHub API on <地址>`（有控制台时另有 `  - Web Console: http://<地址>/web/`）；发行版双击启动时这些只留在启动窗口，窗口关闭后不能从文件回读，启动器若另行转存 stdout，只能从该转存文件读取。`logs/datahub.log` 是 JSON 行，启动记录为 `"msg":"Starting DataHub HTTP listeners"`，只取 `host`、`api_port`、`web_port`；该文件不含 `Starting DataHub API on`。无论从哪个通道取得，都只取与当前进程、本次启动对应的最后一条；更早的启动只是历史候选，不能当运行事实。能拿到进程信息时，以可执行文件目录与实际监听地址为准，日志和配置只作印证。只读必要启动字段，不整份带入，不扫描端口或扩大外呼。
-2. **配置文件**：`configs/config.yaml`，其次是同目录的 `config.yaml`。只读 `server.host` 与 `server.port` 两个键，不整份读取，也不回显其他配置段。
-3. **覆盖顺序**：内嵌默认值 < 配置文件 < 环境变量（`DATAHUB_SERVER_HOST`、`DATAHUB_SERVER_PORT`）< 命令行 `--host`、`--port`。有环境变量或启动参数时以实际运行值为准，不能只看配置文件。
+1. **启动记录按输出通道读取**：终端或启动器捕获的 stdout 里才有 `Starting DataHub API on <地址>`（有控制台时另有 `Web Console: http://<地址>/web/?token=<令牌>`）；发行版双击启动时这些只留在启动窗口，窗口关闭后不能从文件回读，启动器若另行转存 stdout，只能从该转存文件读取。`logs/datahub.log` 是 JSON 行，启动记录为 `"msg":"Starting DataHub HTTP listeners"`，只取 `host`、`api_port`、`web_port`；该文件不含 `Starting DataHub API on`。无论从哪个通道取得，都只取与当前进程、本次启动对应的最后一条；更早的启动只是历史候选，不能当运行事实。能拿到进程信息时，以可执行文件目录与实际监听地址为准，日志和配置只作印证。只读必要启动字段，不整份带入，不扫描端口或扩大外呼。控制台链接里的 `token` 是管理凭据，按下一节使用，不回显。
+2. **配置文件**：`configs/config.yaml`，其次是同目录的 `config.yaml`。只读 `server.host`、`server.port` 与 `console.token` 三个键，不整份读取，也不回显其他配置段。
+3. **覆盖顺序**：内嵌默认值 < 配置文件 < 环境变量（`DATAHUB_SERVER_HOST`、`DATAHUB_SERVER_PORT`、`DATAHUB_CONSOLE_TOKEN`）< 命令行 `--host`、`--port`。有环境变量或启动参数时以实际运行值为准，不能只看配置文件。
 4. **进程与监听**：能拿到进程信息时，以「可执行文件所在目录 + 它实际监听的地址」为准，配置和日志只用来印证。
 5. **都没有**：发行版默认监听 `127.0.0.1:6800`。可以把它当候选，但要说清这是默认值假设，未经运行确认。
+
+## 控制台访问凭据
+
+实例配置了 `console.token` 时，控制面入口都要 `Authorization: Bearer <令牌>`：
+
+- 令牌来源：实例 `configs/config.yaml` 的 `console.token`，或启动输出 `Web Console: <地址>/web/?token=…` 的 `token` 参数；环境变量 `DATAHUB_CONSOLE_TOKEN` 覆盖配置。两个来源都是管理凭据，只在本次任务内使用，不回显、不写进报告或群聊。
+- 需要带头的入口：`/api/console/*`、`/web/*`、`/swagger/*`、WebSocket 升级。`/ping` 保持开放。
+- 用 Bearer 访问时不需要 CSRF 头；Cookie 双提交只属于浏览器打开控制台的路径，Agent 不自行维护 Cookie。
+- 配置里没有 `console.token` 的旧实例照旧不加鉴权头，不要虚构令牌或登录流程。
 
 拿到候选后：
 
 - `host` 是 `0.0.0.0` 表示所有 IPv4 地址，本机访问用 `127.0.0.1`；是 `::` 或 `[::]` 表示 IPv6 监听，用 `[::1]`，确认是双栈且 `127.0.0.1` 可达时才用 IPv4。不要把这个值当客户端地址，也不要为判断地址族去探端口。
 - 控制台端口通常是 API 端口 + 1（默认 6800 / 6801）。不要把控制台地址当 API，也不要拿网页地址拼 `/swagger/doc.json`。
-- 用一次只读请求 `GET {候选地址}/swagger/doc.json` 确认可读。同一产品可能跑多个实例，`info.title`、`info.version` 相同不能证明就是目标实例；要结合进程、目录与实际监听地址的对应关系核对，核不准就让用户选。
+- 用一次只读请求 `GET {候选地址}/swagger/doc.json`（实例有令牌时带 Bearer 头）确认可读。同一产品可能跑多个实例，`info.title`、`info.version` 相同不能证明就是目标实例；要结合进程、目录与实际监听地址的对应关系核对，核不准就让用户选。
 - 有多个进程或多个安装目录、无法判断目标时，列出候选让用户选，不自己挑一个。
 - 配置与运行结果不一致时按实际观察说明，例如「配置写 6800，但当前进程监听 7000」，不做推测性合并。
 
